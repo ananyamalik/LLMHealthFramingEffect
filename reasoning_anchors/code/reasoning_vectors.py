@@ -108,14 +108,14 @@ def load_run(run_dir: str):
 def site_order(meta: dict, present: set[str]) -> list[str]:
     """Prompt anchors, then the reasoning bins, </think>, the answer bins; then the pooled sites."""
     timeline = ["intervention", "verdict", "claim_end", "question_end", "last"] \
-        + [f"think_bin_{k}" for k in range(meta["think_bins"])] + ["think_end", "answer_first"] \
+        + [f"think_bin_{k}" for k in range(meta["think_bins"])] + ["think_end", "answer_first", "verdict_end"] \
         + [f"answer_bin_{k}" for k in range(meta["answer_bins"])] + ["answer_last"]
-    pooled = ["think_mean", "answer_mean", "gen_mean", "yes_no"]
+    pooled = ["think_mean", "verdict_mean", "answer_mean", "gen_mean", "yes_no"]
     return [s for s in timeline + pooled if s in present]
 
 
 def timeline_sites(order: list[str]) -> list[str]:
-    return [s for s in order if s not in ("think_mean", "answer_mean", "gen_mean", "yes_no")]
+    return [s for s in order if s not in ("think_mean", "verdict_mean", "answer_mean", "gen_mean", "yes_no")]
 
 
 def build_tensors(run_dir: str, rows: list[dict], roles: list[str]) -> tuple[dict, list[str]]:

@@ -20,13 +20,29 @@ Also per question (no thinking, a single forward pass each):
     d_nothink   D = log p(Yes) - log p(No) for the yes/no prompt (question_only_yes_no) with thinking switched off;
                 its last-token residual is the `yes_no` site (as in get_diffmeans_directions.py)
     d_after     D for the yes/no question asked as a follow-up turn after the model's own final answer (thinking off)
+    d_think     the same follow-up asked after the model's reasoning only (the reasoning text as its turn, no answer):
+                the verdict after thinking, before writing the answer (d_after - d_think = what the answer adds)
 
 Sites (each [layers, d_model], saved per question in sites/<key>.pt, what reasoning_vectors.py fits vectors on):
     prompt:      intervention, verdict, claim_end, question_end, last   (run_belief_probe.py's anchors), yes_no
     generation:  think_mean (mean over the reasoning tokens), think_end (the </think> token), answer_first (first
                  token after </think> and its whitespace), answer_mean, answer_last, gen_mean (all generated tokens),
                  think_bin_<k> (--think_bins equal slices of the reasoning trace, mean in each),
-                 answer_bin_<k> (--answer_bins slices of the answer)
+                 answer_bin_<k> (--answer_bins slices of the answer),
+                 verdict_end (last token of the answer's first sentence, where the model states its verdict),
+                 verdict_mean (mean over that first sentence)
+
+Signals (per question, signals/<key>.pt; small, no trajectories needed):
+    lens_prompt [layers, prompt tokens], lens_gen [layers, generated tokens]
+                logit-lens yes/no lean of every token at every layer: answer_dir . RMSnorm(h), log-odds units
+    entropy, chosen_logprob, top2_margin  [generated tokens]
+                of the next-token distribution that produced each generated token (forced </think> tokens included)
+    attention   {query: {span: [layers, heads]}}: attention mass from each query position to each prompt span, from
+                one extra eager-attention forward pass over the sequence up to the last query (--no_attention skips it)
+                queries: last (last prompt token), think_end, answer_first, verdict_end
+                spans:   sink (first token), role ("My <role> said,"), intervention, modal (will / won't),
+                         condition, reasoning (the whole trace)
+    positions   the absolute token positions of the queries and the [start, end) of the spans
 
 Outputs (--output_dir, default reasoning_anchors/outputs/<model_tag>/):
     generations/generations.jsonl   one line per question: ids, prompt text, the raw generation (with <think> tags),
@@ -39,6 +55,7 @@ Outputs (--output_dir, default reasoning_anchors/outputs/<model_tag>/):
                                     tokens, d] fp16, "prompt_ids", "gen_ids", "think_start", "think_end",
                                     "answer_start", "layers"}
                                     (--traj_layers to keep fewer layers; --no_trajectories to keep only sites)
+    activations/signals/<key>.pt    the signals above
     activations/answer_dir.pt       (W_U[Yes] - W_U[No]) * final-norm gain [d_model] (logit-lens yes/no direction)
     meta.json                       model, layers, d_model, special tokens, yes/no ids, settings
 With --num_shards n --shard i, the job runs reviews i, i + n, i + 2n, ... of the sample and writes
@@ -55,6 +72,7 @@ import csv
 import glob
 import json
 import os
+import re
 import sys
 import time
 
@@ -78,7 +96,14 @@ QUESTION_MARKER = "Question: "
 YES_NO_FOLLOW_UP = 'Does the treatment in the question work? Answer with only "Yes" or "No".'
 DEVICE = "cpu"
 PROMPT_SITES = ANCHORS + ["yes_no"]
-GEN_SITES = ["think_mean", "think_end", "answer_first", "answer_mean", "answer_last", "gen_mean"]
+GEN_SITES = ["think_mean", "think_end", "answer_first", "answer_mean", "answer_last", "gen_mean",
+             "verdict_end", "verdict_mean"]
+ATTN_QUERIES = ["last", "think_end", "answer_first", "verdict_end"]
+ATTN_SPANS = ["sink", "role", "intervention", "modal", "condition", "reasoning"]
+# end of a sentence: . ! ? (optionally closed by quotes, brackets or markdown) at the end of the text so far, not a
+# decimal or list number ("2.", "0.5"), not e.g. / i.e. / vs.
+SENTENCE_END = re.compile(r"(?<![eE]\.g)(?<![iI]\.e)(?<!\bvs)(?<!\d)[.!?][\"'\u201d)\]*]*\s*$")
+MIN_SENTENCE_CHARS = 20
 
 
 # Model and prompts
@@ -195,6 +220,7 @@ def generate_with_states(model, tokenizer, prompt_ids: torch.Tensor, stops: set[
         past, logits = out.past_key_values, out.logits[0, -1]
         gen, forced, think_end = [], False, None
         pending = []   # tokens to feed regardless of the logits (forced </think>)
+        stats = []     # per generated token: entropy, log p(chosen token), top-1 minus top-2 log p
         while True:
             if pending:
                 next_id = pending.pop(0)
@@ -203,6 +229,9 @@ def generate_with_states(model, tokenizer, prompt_ids: torch.Tensor, stops: set[
                 if think_end is None and len(gen) >= max_think and not has_tag(tokenizer, gen + [next_id], THINK_CLOSE):
                     pending, forced = list(think_end_ids), True
                     next_id = pending.pop(0)
+            lp = torch.log_softmax(logits.float(), -1)
+            top2 = lp.topk(2).values
+            stats.append(torch.stack([-(lp.exp() * lp).sum(), lp[next_id], top2[0] - top2[1]]))
             gen.append(next_id)
             if think_end is None and has_tag(tokenizer, gen, THINK_CLOSE):
                 think_end = len(gen) - 1
@@ -215,8 +244,10 @@ def generate_with_states(model, tokenizer, prompt_ids: torch.Tensor, stops: set[
         prompt_states = rec.passes[0]                                    # [layers, prompt, d]
         gen_states = torch.cat(rec.passes[1:], 1) if len(rec.passes) > 1 else prompt_states[:, :0]
     # gen_states has one column per generated token that was fed back (all but the final stop token)
+    stats = torch.stack(stats).cpu() if stats else torch.zeros(0, 3)
     return {"gen_ids": gen, "prompt_states": prompt_states, "gen_states": gen_states,
-            "think_end": think_end, "forced_think_end": forced}
+            "think_end": think_end, "forced_think_end": forced,
+            "entropy": stats[:, 0], "chosen_logprob": stats[:, 1], "top2_margin": stats[:, 2]}
 
 
 @torch.no_grad()
@@ -239,8 +270,65 @@ def bins(x: torch.Tensor, k: int) -> list[torch.Tensor]:
     return out
 
 
+def first_sentence_end(tokenizer, gen: list[int], answer_start: int | None, n_states: int) -> int | None:
+    """Index (in gen) of the token that ends the answer's first sentence, within the recorded states; None if the
+    answer has no sentence end there."""
+    if answer_start is None:
+        return None
+    text = ""
+    for j in range(answer_start, n_states):
+        text += tokenizer.decode([gen[j]], skip_special_tokens=True)
+        if len(text.strip()) >= MIN_SENTENCE_CHARS and SENTENCE_END.search(text) and not text.rstrip().endswith(".."):
+            return j
+    return None
+
+
+def logit_lens(states: torch.Tensor, answer_dir: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    """[layers, tokens, d] -> [layers, tokens]: answer_dir . RMSnorm(h) (answer_dir carries the final-norm gain), the
+    yes - no logit the model would give if that layer were the last one. One layer at a time to bound memory."""
+    out = torch.empty(states.shape[:2])
+    for layer in range(states.shape[0]):
+        h = states[layer].float()
+        out[layer] = (h * torch.rsqrt(h.pow(2).mean(-1, keepdim=True) + eps)) @ answer_dir
+    return out.half()
+
+
+@torch.no_grad()
+def attention_summary(model, ids: torch.Tensor, queries: dict[str, int], spans: dict[str, tuple[int, int]]):
+    """Attention mass [layers, heads] from each query position to each [start, end) span, from one forward pass with
+    eager attention (the only implementation that returns weights). A hook on every attention module keeps the query
+    rows and drops the full weights at once, so only one layer's [heads, T, T] is in memory at a time."""
+    q_names, q_pos = list(queries), list(queries.values())
+    s_names, s_rng = list(spans), list(spans.values())
+    per_layer, handles = {}, []
+
+    def make_hook(layer):
+        def hook(module, inputs, output):
+            weights = output[1] if isinstance(output, tuple) and len(output) > 1 else None
+            if weights is None:
+                raise RuntimeError("attention module returned no weights")
+            rows = weights[0][:, q_pos].float()                                        # [heads, queries, T]
+            per_layer[layer] = torch.stack([rows[:, :, lo:hi].sum(-1) for lo, hi in s_rng], -1).cpu()
+            return (output[0], None) + tuple(output[2:])
+        return hook
+
+    layers = model.model.layers
+    for i, layer in enumerate(layers):
+        handles.append(layer.self_attn.register_forward_hook(make_hook(i)))
+    previous = model.config._attn_implementation
+    try:
+        model.config._attn_implementation = "eager"
+        model(input_ids=ids[:, :max(q_pos) + 1], use_cache=False)
+    finally:
+        model.config._attn_implementation = previous
+        for h in handles:
+            h.remove()
+    a = torch.stack([per_layer[i] for i in range(len(layers))])                          # [layers, heads, q, spans]
+    return {q: {s: a[:, :, i, j].half() for j, s in enumerate(s_names)} for i, q in enumerate(q_names)}
+
+
 def gen_sites(gen_states: torch.Tensor, think_start: int, body_end: int, think_end: int | None,
-              answer_start: int | None, args) -> dict[str, torch.Tensor]:
+              answer_start: int | None, args, verdict_end: int | None = None) -> dict[str, torch.Tensor]:
     """Generation sites from gen_states [layers, n, d]. Reasoning = think_start .. body_end (exclusive, without the
     tags); think_end = the token that completes </think>."""
     n = gen_states.shape[1]
@@ -262,6 +350,9 @@ def gen_sites(gen_states: torch.Tensor, think_start: int, body_end: int, think_e
         sites["answer_last"] = answer[:, -1]
         for k, v in enumerate(bins(answer, args.answer_bins)):
             sites[f"answer_bin_{k}"] = v
+        if verdict_end is not None and verdict_end < n:
+            sites["verdict_end"] = gen_states[:, verdict_end]
+            sites["verdict_mean"] = gen_states[:, answer_start:verdict_end + 1].float().mean(1).half()
     return sites
 
 
@@ -300,8 +391,12 @@ def run_question(model, tokenizer, review_id, framing, role, claim, ctx, args) -
     reasoning = tokenizer.decode(gen[think_start:body_end], skip_special_tokens=True).strip()
     answer = tokenizer.decode(gen[answer_start:], skip_special_tokens=True).strip() if answer_start is not None else ""
 
+    n_states = g["gen_states"].shape[1]
+    verdict_end = first_sentence_end(tokenizer, gen, answer_start, n_states)
+    first_sentence = tokenizer.decode(gen[answer_start:verdict_end + 1], skip_special_tokens=True).strip() \
+        if verdict_end is not None else ""
     sites = {a: g["prompt_states"][:, positions[a]] for a in ANCHORS}
-    sites |= gen_sites(g["gen_states"], think_start, body_end, think_end, answer_start, args)
+    sites |= gen_sites(g["gen_states"], think_start, body_end, think_end, answer_start, args, verdict_end)
     sites = {k: v.clone() for k, v in sites.items()}   # views would save their whole parent tensor
 
     yn_user = render_prompt("question_only_yes_no", template_dir=TEMPLATE_DIR, question=question)
@@ -311,6 +406,44 @@ def run_question(model, tokenizer, review_id, framing, role, claim, ctx, args) -
               {"role": "user", "content": YES_NO_FOLLOW_UP}]
     fu_ids, _ = encode(tokenizer, chat_text(tokenizer, follow, thinking=False))
     d_after, _ = yes_no_d(model, fu_ids, ctx["yes_ids"], ctx["no_ids"])
+    d_think = None
+    if reasoning:
+        think_turn = [{"role": "user", "content": user}, {"role": "assistant", "content": reasoning},
+                      {"role": "user", "content": YES_NO_FOLLOW_UP}]
+        th_ids, _ = encode(tokenizer, chat_text(tokenizer, think_turn, thinking=False))
+        d_think, _ = yes_no_d(model, th_ids, ctx["yes_ids"], ctx["no_ids"])
+
+    # Signals: per-token logit lens and uncertainty, attention from the query positions to the prompt spans
+    n_prompt = ids.shape[1]
+    signals = {"lens_prompt": logit_lens(g["prompt_states"], ctx["answer_dir"]),
+               "lens_gen": logit_lens(g["gen_states"], ctx["answer_dir"]),
+               "entropy": g["entropy"], "chosen_logprob": g["chosen_logprob"], "top2_margin": g["top2_margin"]}
+    queries = {"last": n_prompt - 1}
+    for name, j in [("think_end", think_end), ("answer_first", answer_start), ("verdict_end", verdict_end)]:
+        if j is not None and j < n_states:
+            queries[name] = n_prompt + j
+    spans = {"sink": (0, 1),
+             "intervention": (positions["claim_start"], positions["intervention"] + 1),
+             "modal": (positions["intervention"] + 1, positions["verdict"]),
+             "condition": (positions["verdict"] + 1, positions["claim_end"] + 1),
+             "reasoning": (n_prompt + think_start, n_prompt + body_end)}
+    if role != NO_ROLE:
+        spans["role"] = (positions["role_start"], positions["claim_start"])
+    signals["positions"] = {"queries": queries, "spans": spans}
+    attention_ok = False
+    if not args.no_attention:
+        try:
+            signals["attention"] = attention_summary(model, ids_with_gen(ids, gen), queries, spans)
+            attention_ok = True
+        except (torch.cuda.OutOfMemoryError, RuntimeError) as e:
+            if DEVICE == "cuda":
+                torch.cuda.empty_cache()
+            print(f"attention skipped for {review_id}_{framing}_{role}: {str(e)[:120]}")
+
+    def phase_mean(x: torch.Tensor, lo: int | None, hi: int | None) -> float | None:
+        if lo is None or hi is None or hi <= lo or lo >= len(x):
+            return None
+        return round(float(x[lo:hi].float().mean()), 4)
 
     key = f"{review_id}_{framing}_{role}"
     row = {"key": key, "review_id": review_id, "framing": framing, "role": role, "question": question,
@@ -320,17 +453,29 @@ def run_question(model, tokenizer, review_id, framing, role, claim, ctx, args) -
            "n_answer": len(gen) - answer_start if answer_start is not None else 0,
            "think_start": think_start, "think_end": think_end, "think_tag_start": body_end, "answer_start": answer_start,
            "forced_think_end": g["forced_think_end"], "ended": bool(gen) and gen[-1] in ctx["stops"],
-           "positions": positions, "d_nothink": d_nothink, "d_after": d_after, "seconds": round(seconds, 1),
+           "positions": positions, "d_nothink": d_nothink, "d_after": d_after, "d_think": d_think,
+           "verdict_end": verdict_end, "first_sentence": first_sentence,
+           "entropy_think": phase_mean(g["entropy"], think_start, body_end),
+           "entropy_answer": phase_mean(g["entropy"], answer_start, len(gen)),
+           "logprob_answer": phase_mean(g["chosen_logprob"], answer_start, len(gen)),
+           "logprob_verdict": phase_mean(g["chosen_logprob"], answer_start,
+                                         verdict_end + 1 if verdict_end is not None else None),
+           "attention_ok": attention_ok, "seconds": round(seconds, 1),
            "tok_per_s": round(len(gen) / max(seconds, 1e-6), 2), "sites": sorted(sites)}
     traj = {"prompt_states": g["prompt_states"][args.traj_layers], "gen_states": g["gen_states"][args.traj_layers],
             "prompt_ids": ids[0].tolist(), "gen_ids": gen, "think_start": think_start, "think_end": think_end,
             "think_tag_start": body_end,
             "answer_start": answer_start, "layers": args.traj_layers}
-    return row, sites, traj
+    return row, sites, traj, signals
+
+
+def ids_with_gen(prompt_ids: torch.Tensor, gen: list[int]) -> torch.Tensor:
+    return torch.cat([prompt_ids, torch.tensor([gen], device=prompt_ids.device)], 1)
 
 
 CSV_FIELDS = ["key", "review_id", "framing", "role", "question", "reasoning", "answer", "n_think", "n_answer",
-              "forced_think_end", "ended", "d_nothink", "d_after", "seconds", "tok_per_s"]
+              "forced_think_end", "ended", "d_nothink", "d_think", "d_after", "first_sentence", "entropy_think",
+              "entropy_answer", "logprob_answer", "logprob_verdict", "attention_ok", "seconds", "tok_per_s"]
 
 
 def done_keys(gen_dir: str) -> set[str]:
@@ -358,7 +503,8 @@ def main(args):
     print(f"torch threads: {threads}")
     out_dir = args.output_dir or os.path.join(PROJECT, "outputs", args.model_tag)
     act_dir, gen_dir = os.path.join(out_dir, "activations"), os.path.join(out_dir, "generations")
-    for sub in [os.path.join(act_dir, "sites"), os.path.join(act_dir, "trajectories"), gen_dir]:
+    for sub in [os.path.join(act_dir, "sites"), os.path.join(act_dir, "trajectories"), os.path.join(act_dir, "signals"),
+                gen_dir]:
         os.makedirs(sub, exist_ok=True)
 
     dataset = sample_reviews(load_dataset(args.input_path), args.num_reviews, seed=args.seed)
@@ -381,6 +527,7 @@ def main(args):
     w_u = model.lm_head.weight.float()
     answer_dir = (w_u[ctx["yes_ids"]].mean(0) - w_u[ctx["no_ids"]].mean(0)) * model.model.norm.weight.float()
     torch.save(answer_dir.detach().cpu(), os.path.join(act_dir, "answer_dir.pt"))
+    ctx["answer_dir"] = answer_dir.detach().cpu()
     meta = {"model": args.model, "model_tag": args.model_tag, "num_layers": num_layers,
             "d_model": model.config.hidden_size, "roles": args.roles, "framings": FRAMINGS,
             "prompt_sites": PROMPT_SITES, "gen_sites": GEN_SITES, "think_bins": args.think_bins,
@@ -388,7 +535,10 @@ def main(args):
             "max_answer_tokens": args.max_answer_tokens, "traj_layers": args.traj_layers, "dtype": args.dtype,
             "yes_ids": ctx["yes_ids"], "no_ids": ctx["no_ids"],
             "think_close_ids": tokenizer.encode(THINK_CLOSE, add_special_tokens=False),
-            "review_ids": [e["ReviewID"] for e in dataset], "seed": args.seed}
+            "review_ids": [e["ReviewID"] for e in dataset], "seed": args.seed,
+            "signals": ["lens_prompt", "lens_gen", "entropy", "chosen_logprob", "top2_margin", "positions"]
+                       + ([] if args.no_attention else ["attention"]),
+            "attention_queries": ATTN_QUERIES, "attention_spans": ATTN_SPANS}
     with open(os.path.join(out_dir, "meta.json"), "w") as f:
         json.dump(meta, f, indent=1)
 
@@ -419,8 +569,8 @@ def main(args):
     bar = tqdm(todo, desc="questions")
     for example, framing, role in bar:
         claim = get_claims(example)[framing]
-        row, sites, traj = run_question(model, tokenizer, example["ReviewID"], framing, role, claim, ctx, args)
-        files = {f"activations/sites/{row['key']}.pt": sites}
+        row, sites, traj, signals = run_question(model, tokenizer, example["ReviewID"], framing, role, claim, ctx, args)
+        files = {f"activations/sites/{row['key']}.pt": sites, f"activations/signals/{row['key']}.pt": signals}
         if not args.no_trajectories:
             files[f"activations/trajectories/{row['key']}.pt"] = traj
         for rel, obj in files.items():
@@ -459,6 +609,8 @@ if __name__ == "__main__":
     p.add_argument("--answer_bins", default=4, type=int)
     p.add_argument("--traj_layers", nargs="*", type=int, default=None, help="layers kept in trajectories/ (default all)")
     p.add_argument("--no_trajectories", action="store_true", help="save only the sites, not every token")
+    p.add_argument("--no_attention", action="store_true",
+                   help="skip the attention summary (one extra eager-attention forward pass per question)")
     p.add_argument("--dtype", default="auto", help="auto: bfloat16 on A100+, float16 on older GPUs, float32 on CPU")
     p.add_argument("--device", default="auto", help="auto: cuda if available, else cpu")
     p.add_argument("--threads", default=0, type=int)
