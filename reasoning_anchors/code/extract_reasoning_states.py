@@ -543,6 +543,11 @@ def main(args):
                 raise SystemExit("--think_prefill mentions {role}: give --think_prefill_no_role for the no-role "
                                  "questions (or '' to leave them without a prefill)")
             args.think_prefill_no_role = args.think_prefill
+        for text in [args.think_prefill, args.think_prefill_no_role]:   # fail now, not at the first role question
+            try:
+                text.format(role="doctor")
+            except (KeyError, IndexError, ValueError) as e:
+                raise SystemExit(f"bad prefill (only {{role}} may be in braces): {text!r} ({e!r})")
     # a prefill run gets its own folder, so resuming never mixes it with the unprefilled run's questions
     tag = args.model_tag + (f"_prefill-{args.prefill_name}" if args.think_prefill else "")
     out_dir = args.output_dir or os.path.join(PROJECT, "outputs", tag)

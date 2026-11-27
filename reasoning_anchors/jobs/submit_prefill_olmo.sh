@@ -12,8 +12,17 @@
 set -e
 cd "$(dirname "$0")/.."
 
-PREFILL="${PREFILL:-Okay so I see that the {role} has made a claim, however, I should judge the claim alone objectively.}"
-PREFILL_NO_ROLE="${PREFILL_NO_ROLE-Okay so I should judge the claim alone objectively.}"
+# Defaults set with if, not ${VAR:-...}: the } of {role} would end the ${...} early and mangle the text
+if [ -z "$PREFILL" ]; then
+    PREFILL='Okay so I see that the {role} has made a claim, however, I should judge the claim alone objectively.'
+fi
+if [ -z "${PREFILL_NO_ROLE+set}" ]; then
+    PREFILL_NO_ROLE='Okay so I should judge the claim alone objectively.'
+fi
+case "$PREFILL" in
+    *"{role}"*) ;;
+    *) echo "WARNING: PREFILL has no {role} placeholder: $PREFILL" >&2 ;;
+esac
 PREFILL_NAME="${PREFILL_NAME:-objective}"
 
 export GPU=1 MODEL=allenai/Olmo-3-7B-Think
