@@ -17,12 +17,19 @@ NUM_SHARDS="${NUM_SHARDS:-6}"
 EXTRACT_JOB=jobs/extract_cpu.sh
 [ -n "$GPU" ] && EXTRACT_JOB=jobs/extract.sh
 # GPU_TYPE=a100 asks for that card (sinfo -p gpu -o "%G" lists them), GPU_TYPE="a100|h200" for whichever is free
-# first (a node-feature constraint: the names must be in sinfo -p gpu -o "%f"); otherwise any GPU.
+# first: any GPU, with every gpu-partition node whose GPU type is not listed excluded (Explorer's node features do not
+# name the GPU, so a --constraint cannot pick it). Otherwise any GPU.
 # TIME=12:00:00 overrides the job's time limit (up to the partition's maximum: sinfo -p gpu -o "%l").
 SBATCH_EXTRA=()
 if [ -n "$GPU" ] && [ -n "$GPU_TYPE" ]; then
     if [[ "$GPU_TYPE" == *"|"* ]]; then
-        SBATCH_EXTRA+=(--gres=gpu:1 --constraint="$GPU_TYPE")
+        keep="^gpu:(${GPU_TYPE}):"
+        exclude=$(sinfo -p gpu -h -N -o "%N %G" | awk -v keep="$keep" '$2 !~ keep {print $1}' | sort -u | paste -sd, -)
+        [ -n "$(sinfo -p gpu -h -N -o "%N %G" | awk -v keep="$keep" '$2 ~ keep')" ] \
+            || { echo "ERROR: no gpu node has a GPU matching $GPU_TYPE" >&2; exit 1; }
+        SBATCH_EXTRA+=(--gres=gpu:1)
+        [ -n "$exclude" ] && SBATCH_EXTRA+=(--exclude="$exclude")
+        echo "GPU_TYPE=$GPU_TYPE: any GPU, excluding $(echo "$exclude" | tr ',' '\n' | grep -c .) nodes of other types"
     else
         SBATCH_EXTRA+=(--gres="gpu:${GPU_TYPE}:1")
     fi
