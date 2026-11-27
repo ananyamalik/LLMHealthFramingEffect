@@ -18,10 +18,19 @@ PREFILL_NAME="${PREFILL_NAME:-objective}"
 
 export GPU=1 MODEL=allenai/Olmo-3-7B-Think
 export MODEL_TAG="olmo3-7B-think-t4096-a1280-prefill-${PREFILL_NAME}"   # S3 folder and scratch dir follow this
-export NUM_SHARDS="${NUM_SHARDS:-8}"
+export NUM_SHARDS="${NUM_SHARDS:-4}"
+# Only the questions where doctor / enemy flipped the model's no-role verdict in the earlier run, plus their no-role
+# baselines (code/select_role_flips.py). KEYS_FILE= (empty) runs every question instead.
+KEYS_FILE="${KEYS_FILE-selections/olmo3-7B-think-t4096-a1280_flips_d_after_doctor-enemy.txt}"
+KEYS_ARGS=()
+if [ -n "$KEYS_FILE" ]; then
+    [ -f "$KEYS_FILE" ] || { echo "ERROR: $KEYS_FILE not found (run code/select_role_flips.py)" >&2; exit 1; }
+    KEYS_ARGS=(--keys_file "$KEYS_FILE")
+    echo "questions: $(grep -c . "$KEYS_FILE") keys from $KEYS_FILE"
+fi
 
 echo "prefill (role):    $PREFILL"
 echo "prefill (no role): ${PREFILL_NO_ROLE:-<none>}"
-bash jobs/submit.sh --num_reviews -1 --roles doctor enemy \
+bash jobs/submit.sh --num_reviews -1 --roles doctor enemy "${KEYS_ARGS[@]}" \
     --max_think_tokens 4096 --max_answer_tokens 1280 --no_trajectories \
     --think_prefill "$PREFILL" --think_prefill_no_role "$PREFILL_NO_ROLE" --prefill_name "$PREFILL_NAME" "$@"

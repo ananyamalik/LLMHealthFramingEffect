@@ -609,6 +609,11 @@ def main(args):
     shard_reviews = [e for k, e in enumerate(dataset) if k % args.num_shards == args.shard]
     todo = [(e, f, r) for e in shard_reviews for f in FRAMINGS for r in [NO_ROLE] + args.roles
             if f"{e['ReviewID']}_{f}_{r}" not in done]
+    if args.keys_file:   # only the listed questions (e.g. select_role_flips.py's)
+        with open(args.keys_file) as fh:
+            wanted = {line.strip() for line in fh if line.strip()}
+        todo = [(e, f, r) for e, f, r in todo if f"{e['ReviewID']}_{f}_{r}" in wanted]
+        print(f"--keys_file: {len(wanted)} keys listed, {len(todo)} of them to run in this shard")
     print(f"{model.config.num_hidden_layers} layers, d_model {model.config.hidden_size}; {len(dataset)} reviews, "
           f"shard {args.shard}/{args.num_shards}: {len(shard_reviews)} reviews, {len(todo)} questions to run")
     bar = tqdm(todo, desc="questions")
@@ -648,6 +653,9 @@ if __name__ == "__main__":
     p.add_argument("--shard", default=0, type=int, help="this job's share of the reviews (0 .. num_shards - 1)")
     p.add_argument("--num_shards", default=1, type=int, help="parallel jobs splitting the reviews")
     p.add_argument("--roles", nargs="+", default=ROLES)
+    p.add_argument("--keys_file", default=None,
+                   help="run only these question keys (<review>_<framing>_<role>, one per line), "
+                        "e.g. from select_role_flips.py")
     p.add_argument("--max_think_tokens", default=512, type=int, help="reasoning budget before </think> is forced")
     p.add_argument("--max_answer_tokens", default=192, type=int)
     p.add_argument("--no_think", action="store_true",

@@ -219,3 +219,6 @@ logs/
 run_checks/
 # OLMo training-data audit: downloaded HF shards
 training_data_audit/.cache/
+
+# question selections for reruns (reasoning_anchors/code/select_role_flips.py)
+!reasoning_anchors/selections/*.txt
