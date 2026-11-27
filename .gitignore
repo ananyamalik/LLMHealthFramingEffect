@@ -214,5 +214,8 @@ __marimo__/
 logs/
 *.txt
 */outputs/
+*/transfer/
 
 run_checks/
+# OLMo training-data audit: downloaded HF shards
+training_data_audit/.cache/

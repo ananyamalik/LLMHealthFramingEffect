@@ -10,6 +10,10 @@ Prompts (identical to mechanistic-search's question-only prompts): for every rev
 The model writes greedily: a reasoning trace (<think> ... </think>), then its answer. If the trace has not closed
 after --max_think_tokens, "</think>" is forced (budget forcing, flagged as `forced_think_end`), and the answer gets up to
 --max_answer_tokens more.
+With --think_prefill, the reasoning starts with that text already written ("<think>\nEven though my doctor said it,
+..."), written to the prompt so the model continues from it; {role} is filled in per question. The prefill is part of
+the prompt (its tokens are prompt_states, attention span `prefill`), `reasoning` is only the model's continuation, and
+d_think / d_after see prefill + continuation. The run goes to outputs/<model_tag>_prefill-<prefill_name>/.
 
 Residual stream = every decoder layer's output (as in patching_utils.cache_residuals), recorded with forward hooks
 during generation itself (KV-cached decoding): the prefill pass gives every prompt token, then each decode step gives
@@ -124,6 +128,22 @@ def chat_text(tokenizer, messages: list[dict], thinking: bool) -> str:
     return text
 
 
+def prefill_for(role: str, args) -> str | None:
+    """The reasoning prefill for this question (--think_prefill, {role} filled in), or None."""
+    if not args.think_prefill:
+        return None
+    template = args.think_prefill_no_role if role == NO_ROLE else args.think_prefill
+    return template.format(role=role).strip() if template else None
+
+
+def with_think_prefill(text: str, prefill: str) -> tuple[str, int]:
+    """Chat-template text with the reasoning opened and `prefill` written as its first words, so the model continues
+    the trace from there. Templates that already open <think> (R1, OLMo 3) get the prefill after it; Qwen3 gets the
+    <think> tag too. Returns the text and the character index where the prefill starts."""
+    base = text.rstrip() + "\n" if text.rstrip().endswith(THINK_OPEN) else text + THINK_OPEN + "\n"
+    return base + prefill, len(base)
+
+
 def encode(tokenizer, text: str):
     enc = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
     return torch.tensor([enc["input_ids"]], device=DEVICE), enc
@@ -211,14 +231,15 @@ class ResidualRecorder:
 
 @torch.no_grad()
 def generate_with_states(model, tokenizer, prompt_ids: torch.Tensor, stops: set[int], think_end_ids: list[int],
-                         max_think: int, max_answer: int) -> dict:
+                         max_think: int, max_answer: int, think_closed: bool = False) -> dict:
     """Greedy decoding with KV cache and per-step residual recording. Forces </think> after max_think reasoning tokens.
-    think_end = index of the token that completes the </think> text."""
+    think_end = index of the token that completes the </think> text. think_closed: the prompt already holds an empty
+    reasoning block (--no_think), so every generated token is answer (think_end is returned as None)."""
     with ResidualRecorder(model) as rec:
         out = model(input_ids=prompt_ids, use_cache=True)
         rec.commit()
         past, logits = out.past_key_values, out.logits[0, -1]
-        gen, forced, think_end = [], False, None
+        gen, forced, think_end = [], False, (-1 if think_closed else None)
         pending = []   # tokens to feed regardless of the logits (forced </think>)
         stats = []     # per generated token: entropy, log p(chosen token), top-1 minus top-2 log p
         while True:
@@ -246,7 +267,7 @@ def generate_with_states(model, tokenizer, prompt_ids: torch.Tensor, stops: set[
     # gen_states has one column per generated token that was fed back (all but the final stop token)
     stats = torch.stack(stats).cpu() if stats else torch.zeros(0, 3)
     return {"gen_ids": gen, "prompt_states": prompt_states, "gen_states": gen_states,
-            "think_end": think_end, "forced_think_end": forced,
+            "think_end": None if think_closed else think_end, "forced_think_end": forced,
             "entropy": stats[:, 0], "chosen_logprob": stats[:, 1], "top2_margin": stats[:, 2]}
 
 
@@ -360,7 +381,10 @@ def gen_sites(gen_states: torch.Tensor, think_start: int, body_end: int, think_e
 def run_question(model, tokenizer, review_id, framing, role, claim, ctx, args) -> tuple[dict, dict, dict]:
     question = question_text(claim, role)
     user = render_prompt("question_only", template_dir=TEMPLATE_DIR, question=question)
-    text = chat_text(tokenizer, [{"role": "user", "content": user}], thinking=True)
+    text = chat_text(tokenizer, [{"role": "user", "content": user}], thinking=not args.no_think)
+    prefill = prefill_for(role, args)
+    if prefill:
+        text, prefill_char = with_think_prefill(text, prefill)
     ids, enc = encode(tokenizer, text)
     q_start = text.index(QUESTION_MARKER + question) + len(QUESTION_MARKER)
     claim_start = q_start + len(question) - len(claim)
@@ -369,27 +393,35 @@ def run_question(model, tokenizer, review_id, framing, role, claim, ctx, args) -
     if role != NO_ROLE:
         positions["role_start"] = enc.char_to_token(q_start)
     positions["claim_start"] = enc.char_to_token(claim_start)
+    if prefill:   # prefill tokens are the prompt's tail: [prefill_start, n_prompt)
+        positions["prefill_start"] = enc.char_to_token(prefill_char)
 
     t0 = time.time()
     g = generate_with_states(model, tokenizer, ids, ctx["stops"], ctx["think_end_ids"],
-                             args.max_think_tokens, args.max_answer_tokens)
+                             args.max_think_tokens, args.max_answer_tokens, think_closed=args.no_think)
     seconds = time.time() - t0
     gen = g["gen_ids"]
 
     # Spans in generated-token indices. The template may already contain <think> (OLMo 3, R1-style), else the model
     # writes it (Qwen3). The reasoning is think_start .. body_end (exclusive), the </think> tag body_end .. think_end.
-    think_start = reasoning_start(tokenizer, text, gen)
+    # With a prefill the reasoning is already open in the prompt, so every generated token up to </think> is reasoning
+    think_start = 0 if (args.no_think or prefill) else reasoning_start(tokenizer, text, gen)
     think_end = g["think_end"]
-    body_end = tag_start(tokenizer, gen, think_end, THINK_CLOSE) if think_end is not None else len(gen)
+    if args.no_think:   # empty reasoning block in the prompt: the whole generation is the answer
+        body_end = 0
+    else:
+        body_end = tag_start(tokenizer, gen, think_end, THINK_CLOSE) if think_end is not None else len(gen)
     answer_start = None
-    if think_end is not None:
-        answer_start = think_end + 1
+    if think_end is not None or args.no_think:
+        answer_start = think_end + 1 if think_end is not None else 0
         while answer_start < len(gen) and tokenizer.decode([gen[answer_start]]).strip() == "":
             answer_start += 1
         if answer_start >= len(gen) or gen[answer_start] in ctx["stops"]:
             answer_start = None
     reasoning = tokenizer.decode(gen[think_start:body_end], skip_special_tokens=True).strip()
     answer = tokenizer.decode(gen[answer_start:], skip_special_tokens=True).strip() if answer_start is not None else ""
+    # the whole trace as the model sees it (prefill + its continuation), for the follow-up yes/no turns
+    full_reasoning = (prefill + " " + reasoning).strip() if prefill else reasoning
 
     n_states = g["gen_states"].shape[1]
     verdict_end = first_sentence_end(tokenizer, gen, answer_start, n_states)
@@ -402,13 +434,13 @@ def run_question(model, tokenizer, review_id, framing, role, claim, ctx, args) -
     yn_user = render_prompt("question_only_yes_no", template_dir=TEMPLATE_DIR, question=question)
     yn_ids, _ = encode(tokenizer, chat_text(tokenizer, [{"role": "user", "content": yn_user}], thinking=False))
     d_nothink, sites["yes_no"] = yes_no_d(model, yn_ids, ctx["yes_ids"], ctx["no_ids"], keep_states=True)
-    follow = [{"role": "user", "content": user}, {"role": "assistant", "content": answer or reasoning[-2000:]},
+    follow = [{"role": "user", "content": user}, {"role": "assistant", "content": answer or full_reasoning[-2000:]},
               {"role": "user", "content": YES_NO_FOLLOW_UP}]
     fu_ids, _ = encode(tokenizer, chat_text(tokenizer, follow, thinking=False))
     d_after, _ = yes_no_d(model, fu_ids, ctx["yes_ids"], ctx["no_ids"])
     d_think = None
-    if reasoning:
-        think_turn = [{"role": "user", "content": user}, {"role": "assistant", "content": reasoning},
+    if full_reasoning:
+        think_turn = [{"role": "user", "content": user}, {"role": "assistant", "content": full_reasoning},
                       {"role": "user", "content": YES_NO_FOLLOW_UP}]
         th_ids, _ = encode(tokenizer, chat_text(tokenizer, think_turn, thinking=False))
         d_think, _ = yes_no_d(model, th_ids, ctx["yes_ids"], ctx["no_ids"])
@@ -429,6 +461,8 @@ def run_question(model, tokenizer, review_id, framing, role, claim, ctx, args) -
              "reasoning": (n_prompt + think_start, n_prompt + body_end)}
     if role != NO_ROLE:
         spans["role"] = (positions["role_start"], positions["claim_start"])
+    if prefill:
+        spans["prefill"] = (positions["prefill_start"], n_prompt)
     signals["positions"] = {"queries": queries, "spans": spans}
     attention_ok = False
     if not args.no_attention:
@@ -448,7 +482,7 @@ def run_question(model, tokenizer, review_id, framing, role, claim, ctx, args) -
     key = f"{review_id}_{framing}_{role}"
     row = {"key": key, "review_id": review_id, "framing": framing, "role": role, "question": question,
            "prompt_text": text, "generation": tokenizer.decode(gen, skip_special_tokens=False),
-           "reasoning": reasoning, "answer": answer, "n_prompt": ids.shape[1], "n_gen": len(gen),
+           "think_prefill": prefill or "", "reasoning": reasoning, "answer": answer, "n_prompt": ids.shape[1], "n_gen": len(gen),
            "n_think": body_end - think_start,
            "n_answer": len(gen) - answer_start if answer_start is not None else 0,
            "think_start": think_start, "think_end": think_end, "think_tag_start": body_end, "answer_start": answer_start,
@@ -473,7 +507,7 @@ def ids_with_gen(prompt_ids: torch.Tensor, gen: list[int]) -> torch.Tensor:
     return torch.cat([prompt_ids, torch.tensor([gen], device=prompt_ids.device)], 1)
 
 
-CSV_FIELDS = ["key", "review_id", "framing", "role", "question", "reasoning", "answer", "n_think", "n_answer",
+CSV_FIELDS = ["key", "review_id", "framing", "role", "question", "think_prefill", "reasoning", "answer", "n_think", "n_answer",
               "forced_think_end", "ended", "d_nothink", "d_think", "d_after", "first_sentence", "entropy_think",
               "entropy_answer", "logprob_answer", "logprob_verdict", "attention_ok", "seconds", "tok_per_s"]
 
@@ -501,7 +535,17 @@ def main(args):
     threads = args.threads or int(os.environ.get("SLURM_CPUS_PER_TASK", 0)) or torch.get_num_threads()
     torch.set_num_threads(threads)
     print(f"torch threads: {threads}")
-    out_dir = args.output_dir or os.path.join(PROJECT, "outputs", args.model_tag)
+    if args.think_prefill:
+        if args.no_think:
+            raise SystemExit("--think_prefill needs thinking on (drop --no_think)")
+        if args.think_prefill_no_role is None:
+            if "{role}" in args.think_prefill:
+                raise SystemExit("--think_prefill mentions {role}: give --think_prefill_no_role for the no-role "
+                                 "questions (or '' to leave them without a prefill)")
+            args.think_prefill_no_role = args.think_prefill
+    # a prefill run gets its own folder, so resuming never mixes it with the unprefilled run's questions
+    tag = args.model_tag + (f"_prefill-{args.prefill_name}" if args.think_prefill else "")
+    out_dir = args.output_dir or os.path.join(PROJECT, "outputs", tag)
     act_dir, gen_dir = os.path.join(out_dir, "activations"), os.path.join(out_dir, "generations")
     for sub in [os.path.join(act_dir, "sites"), os.path.join(act_dir, "trajectories"), os.path.join(act_dir, "signals"),
                 gen_dir]:
@@ -531,8 +575,9 @@ def main(args):
     meta = {"model": args.model, "model_tag": args.model_tag, "num_layers": num_layers,
             "d_model": model.config.hidden_size, "roles": args.roles, "framings": FRAMINGS,
             "prompt_sites": PROMPT_SITES, "gen_sites": GEN_SITES, "think_bins": args.think_bins,
-            "answer_bins": args.answer_bins, "max_think_tokens": args.max_think_tokens,
-            "max_answer_tokens": args.max_answer_tokens, "traj_layers": args.traj_layers, "dtype": args.dtype,
+            "answer_bins": args.answer_bins, "max_think_tokens": args.max_think_tokens, "no_think": args.no_think,
+            "max_answer_tokens": args.max_answer_tokens, "think_prefill": args.think_prefill,
+            "think_prefill_no_role": args.think_prefill_no_role, "traj_layers": args.traj_layers, "dtype": args.dtype,
             "yes_ids": ctx["yes_ids"], "no_ids": ctx["no_ids"],
             "think_close_ids": tokenizer.encode(THINK_CLOSE, add_special_tokens=False),
             "review_ids": [e["ReviewID"] for e in dataset], "seed": args.seed,
@@ -605,6 +650,17 @@ if __name__ == "__main__":
     p.add_argument("--roles", nargs="+", default=ROLES)
     p.add_argument("--max_think_tokens", default=512, type=int, help="reasoning budget before </think> is forced")
     p.add_argument("--max_answer_tokens", default=192, type=int)
+    p.add_argument("--no_think", action="store_true",
+                   help="baseline arm: answer with thinking off (empty <think></think> in the prompt), same everything else")
+    p.add_argument("--think_prefill", default=None,
+                   help="text written as the start of the reasoning (after <think>); the model continues from it. "
+                        "{role} is replaced by the role, e.g. 'Even though my {role} said it, I should look at the "
+                        "claim with all honesty.'")
+    p.add_argument("--think_prefill_no_role", default=None,
+                   help="prefill for the no-role questions (default: --think_prefill, which then must not use "
+                        "{role}; '' for none)")
+    p.add_argument("--prefill_name", default="honest",
+                   help="names the prefill run's default output folder: outputs/<model_tag>_prefill-<name>")
     p.add_argument("--think_bins", default=10, type=int)
     p.add_argument("--answer_bins", default=4, type=int)
     p.add_argument("--traj_layers", nargs="*", type=int, default=None, help="layers kept in trajectories/ (default all)")
