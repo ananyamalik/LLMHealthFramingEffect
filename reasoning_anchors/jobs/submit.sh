@@ -16,6 +16,18 @@ mkdir -p logs
 NUM_SHARDS="${NUM_SHARDS:-6}"
 EXTRACT_JOB=jobs/extract_cpu.sh
 [ -n "$GPU" ] && EXTRACT_JOB=jobs/extract.sh
+# GPU_TYPE=a100 asks for that card (sinfo -p gpu -o "%G" lists them), GPU_TYPE="a100|h200" for whichever is free
+# first (a node-feature constraint: the names must be in sinfo -p gpu -o "%f"); otherwise any GPU.
+# TIME=12:00:00 overrides the job's time limit (up to the partition's maximum: sinfo -p gpu -o "%l").
+SBATCH_EXTRA=()
+if [ -n "$GPU" ] && [ -n "$GPU_TYPE" ]; then
+    if [[ "$GPU_TYPE" == *"|"* ]]; then
+        SBATCH_EXTRA+=(--gres=gpu:1 --constraint="$GPU_TYPE")
+    else
+        SBATCH_EXTRA+=(--gres="gpu:${GPU_TYPE}:1")
+    fi
+fi
+[ -n "$TIME" ] && SBATCH_EXTRA+=(--time="$TIME")
 
 TAG="${MODEL_TAG:-qwen3-0.6B}"
 ids=()
@@ -25,12 +37,16 @@ for ((i = 0; i < NUM_SHARDS; i++)); do
     if [ -n "${S3_URI-default}" ]; then
         export WORK_DIR="/scratch/${USER}/reasoning_anchors/${TAG}/shard_${i}"
     fi
-    id=$(sbatch --parsable --export=ALL --job-name="ra_extract_${i}" "$EXTRACT_JOB" \
+    id=$(sbatch --parsable --export=ALL --job-name="ra_extract_${i}" "${SBATCH_EXTRA[@]}" "$EXTRACT_JOB" \
         --shard "$i" --num_shards "$NUM_SHARDS" "$@")
     ids+=("$id")
     echo "extract shard $i/$NUM_SHARDS: job $id   (log: logs/$(basename "$EXTRACT_JOB" .sh | sed 's/extract/ra_extract/')_${id}.err)"
 done
 unset WORK_DIR   # the analysis uses its own default folder
+if [ -n "$SKIP_ANALYZE" ]; then   # e.g. a --keys_file subset, where no review has every question
+    echo "analysis skipped (SKIP_ANALYZE)"
+    exit 0
+fi
 deps=$(IFS=:; echo "${ids[*]}")
 analyze_id=$(sbatch --parsable --export=ALL --dependency=afterok:"$deps" jobs/analyze.sh)
 echo "analyze: job $analyze_id, starts after jobs ${deps//:/, } all succeed   (log logs/ra_analyze_${analyze_id}.txt)"

@@ -35,6 +35,7 @@ KEYS_ARGS=()
 if [ -n "$KEYS_FILE" ]; then
     [ -f "$KEYS_FILE" ] || { echo "ERROR: $KEYS_FILE not found (run code/select_role_flips.py)" >&2; exit 1; }
     KEYS_ARGS=(--keys_file "$KEYS_FILE")
+    export SKIP_ANALYZE=1   # reasoning_vectors.py needs whole reviews; the subset has none
     echo "questions: $(grep -c . "$KEYS_FILE") keys from $KEYS_FILE"
 fi
 
